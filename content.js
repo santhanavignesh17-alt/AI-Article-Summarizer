@@ -1,13 +1,59 @@
-function getArticleText() {
-  const article = document.querySelector("article");
-  if (article) return article.innerText;
+chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
+  const tabId = tabs[0].id;
 
-  const paragraphs = [...document.querySelectorAll("p")];
-  return paragraphs.map(p => p.innerText).join("\n");
-}
+  try {
+    // Inject Readability.js
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["lib/readability.js"]
+    });
 
-chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
-  if (req.type === "GET_ARTICLE_TEXT") {
-    sendResponse({ text: getArticleText() });
+    // Extract clean article text
+    const result = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        try {
+          const docClone = document.cloneNode(true);
+
+          const article = new Readability(docClone).parse();
+
+          if (article?.textContent?.trim()) {
+            return article.textContent;
+          }
+
+          // Fallback
+          return Array.from(document.querySelectorAll("p"))
+            .map((p) => p.innerText.trim())
+            .filter(Boolean)
+            .join("\n");
+
+        } catch (err) {
+          return Array.from(document.querySelectorAll("p"))
+            .map((p) => p.innerText.trim())
+            .filter(Boolean)
+            .join("\n");
+        }
+      }
+    });
+
+    const text = result?.[0]?.result;
+
+    if (!text || !text.trim()) {
+      throw new Error("No readable article content found.");
+    }
+
+    const type = summaryType.value;
+
+    const summary = await getSmartGeminiSummary(
+      text,
+      type,
+      apiKey
+    );
+
+    resultBox.innerText = summary;
+
+  } catch (err) {
+    resultBox.innerText = "Error: " + err.message;
+    console.error(err);
   }
 });

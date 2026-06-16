@@ -1,23 +1,27 @@
 document.addEventListener("DOMContentLoaded", () => {
   const input = document.getElementById("api-key");
-  const btn = document.getElementById("save-button");
+  const saveButton = document.getElementById("save-button");
 
-  chrome.storage.sync.get(["geminiApiKey"], (res) => {
-    if (res.geminiApiKey) {
-      input.value = res.geminiApiKey;
+  chrome.storage.sync.get(["geminiApiKey"], (result) => {
+    if (result.geminiApiKey) {
+      input.value = result.geminiApiKey;
     }
   });
 
-  btn.addEventListener("click", () => {
-    const key = input.value.trim();
+  saveButton.addEventListener("click", () => {
+    const apiKey = input.value.trim();
 
-    if (!key) {
-      alert("Enter API key");
+    if (!apiKey) {
+      alert("Please enter a Gemini API key.");
       return;
     }
-
-    chrome.storage.sync.set({ geminiApiKey: key }, () => {
-      alert("Saved!");
-    });
+    chrome.storage.sync.set(
+      {
+        geminiApiKey: apiKey
+      },
+      () => {
+        alert("API key saved successfully.");
+      }
+    );
   });
 });

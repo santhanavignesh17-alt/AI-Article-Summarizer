@@ -1,74 +1,36 @@
-document.getElementById("summarize").addEventListener("click", async () => {
-  const resultDiv = document.getElementById("result");
-  resultDiv.innerText = "Loading...";
 
-  const summaryType = document.getElementById("summary-type").value;
+// 1. CHUNKING
 
-  chrome.storage.sync.get(["geminiApiKey"], async ({ geminiApiKey }) => {
-    if (!geminiApiKey) {
-      resultDiv.innerText = "API key missing.";
-      return;
+function chunkText(text, maxChars = 8000) {
+  const chunks = [];
+
+  while (text.length > maxChars) {
+    let splitPoint = text.lastIndexOf("\n", maxChars);
+
+    if (splitPoint === -1) {
+      splitPoint = maxChars;
     }
 
-    chrome.tabs.query({ active: true, currentWindow: true }, ([tab]) => {
-      if (!tab) {
-        resultDiv.innerText = "No active tab found.";
-        return;
-      }
-
-      chrome.scripting.executeScript(
-        {
-          target: { tabId: tab.id },
-          func: () => document.body.innerText
-        },
-        async (results) => {
-          const text = results?.[0]?.result;
-
-          if (!text) {
-            resultDiv.innerText = "No text found on page.";
-            return;
-          }
-
-          try {
-            const summary = await getGeminiSummary(
-              text,
-              summaryType,
-              geminiApiKey
-            );
-
-            resultDiv.innerText = summary;
-          } catch (err) {
-            console.error(err);
-            resultDiv.innerText = err.message;
-          }
-        }
-      );
-    });
-  });
-});
-
-// ==========================================
-// 2. GEMINI API FETCH CALL (Updated to 2.5)
-// ==========================================
-async function getGeminiSummary(text, type, apiKey) {
-  // Crop text to fit within standard model context tokens comfortably
-  const trimmed = text.slice(0, 20000);
-  let prompt = "";
-
-  if (type === "brief") {
-    prompt = `Summarize in 2-3 sentences:\n\n${trimmed}`;
-  } else if (type === "detailed") {
-    prompt = `Give detailed summary:\n\n${trimmed}`;
-  } else {
-    prompt = `Give bullet points summary:\n\n${trimmed}`;
+    chunks.push(text.slice(0, splitPoint).trim());
+    text = text.slice(splitPoint).trim();
   }
 
-  // UPDATED: Fixed endpoint to use the active gemini-2.5-flash model
+  if (text.length) {
+    chunks.push(text);
+  }
+
+  return chunks;
+}
+
+
+// 2. GEMINI API CALL
+
+async function callGemini(prompt, apiKey) {
   const url =
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" +
     encodeURIComponent(apiKey.trim());
-  
-  const res = await fetch(url, {
+
+  const response = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json"
@@ -77,38 +39,406 @@ async function getGeminiSummary(text, type, apiKey) {
       contents: [
         {
           role: "user",
-          parts: [{ text: prompt }]
+          parts: [
+            {
+              text: prompt
+            }
+          ]
         }
       ]
     })
   });
 
-  const data = await res.json();
+  const data = await response.json();
 
-  if (!res.ok) {
-    console.error("Gemini API Error:", data);
-    throw new Error(data.error?.message || "Gemini error");
+  if (!response.ok) {
+    throw new Error(
+      data?.error?.message || "Gemini API request failed"
+    );
   }
 
-  return data.candidates?.[0]?.content?.parts?.[0]?.text;
+  return (
+    data?.candidates?.[0]?.content?.parts?.[0]?.text || ""
+  );
 }
-document.getElementById("copy-btn").addEventListener("click", () => {
-  const summaryText = document.getElementById("result").innerText;
 
-  if (summaryText && summaryText.trim() !== "") {
-    navigator.clipboard
-      .writeText(summaryText)
-      .then(() => {
-        const copyBtn = document.getElementById("copy-btn");
-        const originalText = copyBtn.innerText;
 
-        copyBtn.innerText = "Copied!";
-        setTimeout(() => {
-          copyBtn.innerText = originalText;
-        }, 2000);
-      })
-      .catch((err) => {
-        console.error("Failed to copy text: ", err);
-      });
+// 3. EXTRACT ARTICLE USING READABILITY
+
+async function extractPageText(tabId) {
+  const result = await chrome.scripting.executeScript({
+    target: { tabId },
+
+    func: () => {
+      try {
+        const article =
+          new Readability(
+            document.cloneNode(true)
+          ).parse();
+
+        if (article?.textContent?.trim()) {
+          return `
+TITLE:
+${article.title || document.title}
+
+CONTENT:
+${article.textContent}
+          `;
+        }
+
+        const main =
+          document.querySelector("main") ||
+          document.body;
+
+        return `
+TITLE:
+${document.title}
+
+CONTENT:
+${main.innerText}
+        `;
+      } catch (err) {
+        const main =
+          document.querySelector("main") ||
+          document.body;
+
+        return `
+TITLE:
+${document.title}
+
+CONTENT:
+${main.innerText}
+        `;
+      }
+    }
+  });
+
+  return result?.[0]?.result || "";
+}
+
+
+// 4. SUMMARIZE CHUNKS
+
+async function summarizeChunks(chunks, apiKey) {
+  return Promise.all(
+    chunks.map((chunk) =>
+      callGemini(
+        `
+Summarize this section.
+
+Rules:
+- Preserve names
+- Preserve organizations
+- Preserve dates
+- Preserve numbers
+- Preserve key findings
+- Preserve conclusions
+- Do not add information
+- Do not omit important facts
+
+SECTION:
+
+${chunk}
+        `,
+        apiKey
+      )
+    )
+  );
+}
+
+
+// 5. COMBINE CHUNK SUMMARIES
+
+async function combineSummaries(
+  summaries,
+  type,
+  apiKey
+) {
+  let instruction = "";
+
+  if (type === "brief") {
+    instruction = `
+Create a concise 3-5 sentence summary.
+
+Rules:
+- Preserve important facts
+- Mention the main topic
+- Mention major conclusions
+`;
+  } else if (type === "detailed") {
+    instruction = `
+Create a structured summary.
+
+Format:
+
+Overview
+
+Key Points
+
+Important Details
+
+Conclusion
+
+Rules:
+- Use only information provided
+- Preserve names
+- Preserve dates
+- Preserve numbers
+- Preserve organizations
+- No opinions
+- No recommendations
+- No invented facts
+`;
+  } else {
+    instruction = `
+Create bullet points.
+
+Rules:
+- 5-10 bullets
+- Preserve important facts
+- Preserve names
+- Preserve dates
+- Preserve numbers
+- No unnecessary explanations
+`;
   }
-});
+
+  return await callGemini(
+    `
+${instruction}
+
+${summaries.join("\n\n")}
+    `,
+    apiKey
+  );
+}
+
+// 6. MAIN SUMMARY PIPELINE
+
+async function getSmartGeminiSummary(
+  text,
+  type,
+  apiKey
+) {
+  let instruction = "";
+
+  if (type === "brief") {
+    instruction = `
+Summarize the article in 3-5 sentences.
+
+Rules:
+- Preserve names
+- Preserve dates
+- Preserve numbers
+- Mention key findings
+- Mention conclusions
+- Do not invent information
+If information is not explicitly stated in the article,
+do not include it.
+`;
+  } else if (type === "detailed") {
+    instruction = `
+Create a structured summary.
+
+Rules:
+- Use ONLY information from the article
+- Do not add opinions
+- Do not add recommendations
+- Do not add analysis
+- Do not imagine missing details
+- Preserve names, dates, organizations and numbers
+- Remove repetition
+- Be concise
+
+Format:
+
+Overview
+(2-3 sentences)
+
+Key Initiatives
+- bullet points
+
+Additional Facts
+- include only facts NOT already mentioned above
+- avoid repetition
+
+Conclusion
+(1-2 sentences)
+
+If information is not explicitly stated in the article, do not include it.
+`;
+  } else {
+    instruction = `
+Summarize the article as bullet points.
+
+Rules:
+- 5-10 bullets
+- Preserve names
+- Preserve dates
+- Preserve numbers
+- Preserve conclusions
+If information is not explicitly stated in the article,
+do not include it.
+`;
+  }
+
+  // Small & medium articles
+  if (text.length < 30000) {
+    return await callGemini(
+      `
+${instruction}
+
+ARTICLE:
+
+${text}
+      `,
+      apiKey
+    );
+  }
+
+  // Large articles
+  const chunks = chunkText(text, 8000);
+
+  const partialSummaries =
+    await summarizeChunks(
+      chunks,
+      apiKey
+    );
+
+  return await combineSummaries(
+    partialSummaries,
+    type,
+    apiKey
+  );
+}
+
+
+// 7. UI ELEMENTS
+
+const resultBox =
+  document.getElementById("result");
+
+const summarizeBtn =
+  document.getElementById("summarize");
+
+const copyBtn =
+  document.getElementById("copy-btn");
+
+const summaryType =
+  document.getElementById("summary-type");
+
+
+// 8. COPY BUTTON
+
+copyBtn.addEventListener(
+  "click",
+  async () => {
+    const text = resultBox.innerText;
+
+    if (!text.trim()) return;
+
+    try {
+      await navigator.clipboard.writeText(
+        text
+      );
+
+      const oldText =
+        copyBtn.innerText;
+
+      copyBtn.innerText =
+        "Copied!";
+
+      setTimeout(() => {
+        copyBtn.innerText =
+          oldText;
+      }, 1500);
+    } catch (err) {
+      console.error(err);
+    }
+  }
+);
+
+// 9. SUMMARIZE BUTTON
+
+summarizeBtn.addEventListener(
+  "click",
+  async () => {
+    resultBox.innerHTML =
+      "Reading article and generating summary...";
+
+    chrome.storage.sync.get(
+      ["geminiApiKey"],
+      async (data) => {
+        const apiKey =
+          data.geminiApiKey;
+
+        if (!apiKey) {
+          resultBox.innerText =
+            "Please add your Gemini API key in Settings.";
+          return;
+        }
+
+        try {
+          const tabs =
+            await chrome.tabs.query({
+              active: true,
+              currentWindow: true
+            });
+
+          const tabId =
+            tabs[0].id;
+
+          // Inject Readability
+          try {
+            await chrome.scripting.executeScript(
+              {
+                target: {
+                  tabId
+                },
+                files: [
+                  "lib/readability.js"
+                ]
+              }
+            );
+          } catch (e) {
+            console.log(
+              "Readability already injected"
+            );
+          }
+
+          // Extract article
+          const text =
+            await extractPageText(
+              tabId
+            );
+
+          if (
+            !text ||
+            !text.trim()
+          ) {
+            throw new Error(
+              "No readable article content found."
+            );
+          }
+
+          // Generate summary
+          const summary =
+            await getSmartGeminiSummary(
+              text,
+              summaryType.value,
+              apiKey
+            );
+
+          resultBox.innerText =
+            summary;
+        } catch (err) {
+          console.error(err);
+
+          resultBox.innerText =
+            "Error: " +
+            err.message;
+        }
+      }
+    );
+  }
+);
